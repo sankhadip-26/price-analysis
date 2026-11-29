@@ -1,0 +1,128 @@
+WITH date_range AS (
+  SELECT
+    DATE '2026-08-25' AS start_90d,
+    DATE '2026-11-27' AS end_date
+),
+
+base AS (
+  SELECT
+    DATE(oo.create_date, 'Asia/Kolkata') AS order_date,
+    nt.division AS division,
+    COALESCE(pb.name, 'NA') AS brand,
+    pp.variant_id AS style_id,
+    SAFE_CAST(oi.quantity AS NUMERIC) AS quantity,
+    SAFE_CAST(oi.sp AS NUMERIC) AS sp_num
+
+  FROM `slikk-prod.slikkprodpublic.order_order` oo
+
+  JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oo.id = oi.order_id
+
+  JOIN `slikk-prod.slikkprodpublic.product_product` pp
+    ON pp.id = oi.product_id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+    ON pb.id = pp.brand_id
+
+  LEFT JOIN `slikk-prod.slikkanalytics.silver_new_product_tags` nt
+    ON nt.product_id = pp.id
+
+  CROSS JOIN date_range d
+
+  WHERE
+    oo.status NOT IN ('OPEN', 'FAILED')
+    AND oo.delivery_type != 'EXCHANGE'
+    AND DATE(oo.create_date, 'Asia/Kolkata')
+        BETWEEN d.start_90d AND d.end_date
+    AND nt.division IS NOT NULL
+    AND pp.variant_id IS NOT NULL
+),
+
+-- All styles sold during the 3-month period
+style_sales AS (
+  SELECT
+    division,
+    brand,
+    style_id,
+
+    SUM(IF(order_date = DATE '2026-11-25', quantity, 0))
+      AS qty_25_nov,
+
+    SAFE_DIVIDE(
+      SUM(IF(order_date = DATE '2026-11-25', sp_num * quantity, 0)),
+      SUM(IF(order_date = DATE '2026-11-25', quantity, 0))
+    ) AS avg_sp_25_nov,
+
+    SUM(IF(order_date = DATE '2026-11-27', quantity, 0))
+      AS qty_27_nov,
+
+    SAFE_DIVIDE(
+      SUM(IF(order_date = DATE '2026-11-27', sp_num * quantity, 0)),
+      SUM(IF(order_date = DATE '2026-11-27', quantity, 0))
+    ) AS avg_sp_27_nov,
+
+    SUM(quantity) AS total_qty_last_3_months
+
+  FROM base
+  GROUP BY 1, 2, 3
+),
+
+-- Rank all styles before applying the display filter
+ranked AS (
+  SELECT
+    *,
+    SUM(total_qty_last_3_months) OVER (
+      PARTITION BY division, brand
+    ) AS brand_total_qty,
+
+    SUM(total_qty_last_3_months) OVER (
+      PARTITION BY division, brand
+      ORDER BY total_qty_last_3_months DESC, style_id
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cumulative_qty
+
+  FROM style_sales
+),
+
+-- Keep only styles sold on either comparison date
+final_data AS (
+  SELECT
+    *,
+    ROUND(
+      SAFE_DIVIDE(cumulative_qty, brand_total_qty) * 100,
+      2
+    ) AS cumulative_qty_contribution_pct,
+
+    CASE
+      WHEN SAFE_DIVIDE(
+        cumulative_qty - total_qty_last_3_months,
+        brand_total_qty
+      ) < 0.80
+      THEN 'TOP 80%'
+      ELSE 'REMAINING 20%'
+    END AS style_contribution_segment
+
+  FROM ranked
+  WHERE qty_25_nov > 0
+     OR qty_27_nov > 0
+)
+
+SELECT
+  division,
+  brand,
+  style_id,
+  qty_25_nov,
+  ROUND(avg_sp_25_nov, 2) AS avg_sp_25_nov,
+  qty_27_nov,
+  ROUND(avg_sp_27_nov, 2) AS avg_sp_27_nov,
+  total_qty_last_3_months,
+  cumulative_qty_contribution_pct,
+  style_contribution_segment
+
+FROM final_data
+
+ORDER BY
+  division,
+  brand,
+  total_qty_last_3_months DESC,
+  style_id;
