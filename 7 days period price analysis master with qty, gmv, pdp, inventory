@@ -1,0 +1,910 @@
+WITH date_range AS (
+  SELECT
+    DATE '2026-12-01' AS today,
+    DATE '2026-09-02' AS start_90d,
+
+    DATE '2026-11-17' AS prev_start,
+    DATE '2026-11-23' AS prev_end,
+
+    DATE '2026-11-24' AS curr_start,
+    DATE '2026-11-30' AS curr_end
+),
+
+-- =====================================================
+-- 1. ALL PLATFORM SALES
+-- =====================================================
+
+all_sales AS (
+  SELECT
+    DATE(oo.create_date, 'Asia/Kolkata') AS order_date,
+    oi.product_id,
+
+    SAFE_CAST(oi.quantity AS NUMERIC) AS quantity,
+
+    SAFE_CAST(oi.sp AS NUMERIC) AS sp_num,
+
+    SAFE_CAST(oi.sp AS NUMERIC)
+      * SAFE_CAST(oi.quantity AS NUMERIC) AS gmv
+
+  FROM `slikk-prod.slikkprodpublic.order_order` oo
+
+  JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oo.id = oi.order_id
+
+  CROSS JOIN date_range d
+
+  WHERE
+    oo.status NOT IN ('OPEN', 'FAILED')
+    AND oo.delivery_type != 'EXCHANGE'
+
+    AND oo.create_date >= TIMESTAMP(
+      d.start_90d, 'Asia/Kolkata'
+    )
+
+    AND oo.create_date < TIMESTAMP(
+      d.today, 'Asia/Kolkata'
+    )
+),
+
+-- =====================================================
+-- 2. OVERALL PLATFORM TOTALS
+-- =====================================================
+
+platform_totals AS (
+  SELECT
+    SUM(IF(
+      order_date BETWEEN d.prev_start AND d.prev_end,
+      quantity, 0
+    )) AS prev_platform_qty,
+
+    SUM(IF(
+      order_date BETWEEN d.curr_start AND d.curr_end,
+      quantity, 0
+    )) AS curr_platform_qty,
+
+    SUM(IF(
+      order_date BETWEEN d.prev_start AND d.prev_end,
+      gmv, 0
+    )) AS prev_platform_gmv,
+
+    SUM(IF(
+      order_date BETWEEN d.curr_start AND d.curr_end,
+      gmv, 0
+    )) AS curr_platform_gmv
+
+  FROM all_sales
+  CROSS JOIN date_range d
+),
+
+-- =====================================================
+-- 3. PRODUCT TAXONOMY
+-- =====================================================
+
+tags AS (
+  SELECT DISTINCT
+    product_id,
+    division
+
+  FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+
+  WHERE division IS NOT NULL
+),
+
+-- =====================================================
+-- 4. COMMON PRODUCT MASTER
+-- =====================================================
+
+product_master AS (
+  SELECT
+    pp.id AS product_id,
+
+    pp.sku,
+    pp.skid,
+    pp.barcode,
+
+    LOWER(TRIM(sc.code)) AS company_code,
+
+    nt.division,
+
+    COALESCE(pb.name, 'NA') AS brand,
+
+    pp.variant_id AS style_id
+
+  FROM `slikk-prod.slikkprodpublic.product_product` pp
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+    ON pb.id = pp.brand_id
+
+  LEFT JOIN `slikk-prod.slikkprodpublic.store_company` sc
+    ON sc.id = pp.company_id
+
+  JOIN tags nt
+    ON nt.product_id = pp.id
+
+  WHERE pp.variant_id IS NOT NULL
+),
+
+-- =====================================================
+-- 5. STYLE LEVEL SALES BASE
+-- =====================================================
+
+sales_base AS (
+  SELECT
+    s.order_date,
+    pm.division,
+    pm.brand,
+    pm.style_id,
+    s.quantity,
+    s.sp_num,
+    s.gmv
+
+  FROM all_sales s
+
+  JOIN product_master pm
+    ON pm.product_id = s.product_id
+),
+
+-- =====================================================
+-- 6. STYLE LEVEL SALES FOR BOTH PERIODS
+-- =====================================================
+
+style_sales AS (
+  SELECT
+    division,
+    brand,
+    style_id,
+
+    SUM(IF(
+      order_date BETWEEN d.prev_start AND d.prev_end,
+      quantity, 0
+    )) AS prev_7d_qty,
+
+    SUM(IF(
+      order_date BETWEEN d.curr_start AND d.curr_end,
+      quantity, 0
+    )) AS curr_7d_qty,
+
+    SUM(IF(
+      order_date BETWEEN d.prev_start AND d.prev_end,
+      gmv, 0
+    )) AS prev_7d_gmv,
+
+    SUM(IF(
+      order_date BETWEEN d.curr_start AND d.curr_end,
+      gmv, 0
+    )) AS curr_7d_gmv,
+
+    SUM(quantity) AS total_qty_last_90d
+
+  FROM sales_base
+
+  CROSS JOIN date_range d
+
+  GROUP BY 1, 2, 3
+),
+
+-- =====================================================
+-- 7. HISTORICAL QUANTITY CONTRIBUTION
+-- =====================================================
+
+ranked AS (
+  SELECT
+    *,
+
+    SUM(total_qty_last_90d) OVER (
+      PARTITION BY division, brand
+    ) AS brand_total_qty,
+
+    SUM(total_qty_last_90d) OVER (
+      PARTITION BY division, brand
+      ORDER BY total_qty_last_90d DESC, style_id
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cumulative_qty
+
+  FROM style_sales
+),
+
+-- =====================================================
+-- 8. ASP, STYLE SEGMENT AND PLATFORM SHARE
+-- =====================================================
+
+style_metrics AS (
+  SELECT
+    r.*,
+
+    CASE
+      WHEN SAFE_DIVIDE(
+        cumulative_qty - total_qty_last_90d,
+        brand_total_qty
+      ) < 0.80
+      THEN 'TOP 80%'
+      ELSE 'REMAINING 20%'
+    END AS style_contribution_segment,
+
+    SAFE_DIVIDE(
+      prev_7d_gmv,
+      prev_7d_qty
+    ) AS prev_7d_asp,
+
+    SAFE_DIVIDE(
+      curr_7d_gmv,
+      curr_7d_qty
+    ) AS curr_7d_asp,
+
+    SAFE_DIVIDE(
+      prev_7d_qty,
+      p.prev_platform_qty
+    ) * 100 AS prev_qty_share_pct,
+
+    SAFE_DIVIDE(
+      curr_7d_qty,
+      p.curr_platform_qty
+    ) * 100 AS curr_qty_share_pct,
+
+    SAFE_DIVIDE(
+      prev_7d_gmv,
+      p.prev_platform_gmv
+    ) * 100 AS prev_gmv_share_pct,
+
+    SAFE_DIVIDE(
+      curr_7d_gmv,
+      p.curr_platform_gmv
+    ) * 100 AS curr_gmv_share_pct,
+
+    prev_7d_gmv * SAFE_DIVIDE(
+      p.curr_platform_gmv,
+      p.prev_platform_gmv
+    ) AS expected_gmv_vs_platform
+
+  FROM ranked r
+
+  CROSS JOIN platform_totals p
+
+  WHERE
+    prev_7d_qty > 0
+    OR curr_7d_qty > 0
+),
+
+-- =====================================================
+-- 9. PDP EVENT PRODUCT IDS
+-- =====================================================
+
+pdp_event_ids AS (
+  SELECT DISTINCT
+    LOWER(TRIM(e.product_id)) AS event_product_id
+
+  FROM `slikk-prod.slikksilver.silver_pdp_events` e
+
+  CROSS JOIN date_range d
+
+  WHERE
+    e.create_date BETWEEN d.prev_start AND d.curr_end
+    AND e.product_id IS NOT NULL
+    AND TRIM(e.product_id) != ''
+),
+
+-- =====================================================
+-- 10. PDP PRODUCT MAPPING
+-- PRIORITY: SKID > SKU > BARCODE
+-- =====================================================
+
+product_mapping AS (
+  SELECT
+    event_product_id,
+    product_id
+
+  FROM (
+    SELECT
+      e.event_product_id,
+      pp.id AS product_id,
+
+      ROW_NUMBER() OVER (
+        PARTITION BY e.event_product_id
+
+        ORDER BY
+          CASE
+            WHEN e.event_product_id =
+              LOWER(TRIM(pp.skid)) THEN 1
+
+            WHEN e.event_product_id =
+              LOWER(TRIM(pp.sku)) THEN 2
+
+            WHEN e.event_product_id =
+              LOWER(TRIM(pp.barcode)) THEN 3
+          END,
+
+          pp.id
+      ) AS rn
+
+    FROM pdp_event_ids e
+
+    JOIN `slikk-prod.slikkprodpublic.product_product` pp
+
+      ON e.event_product_id = LOWER(TRIM(pp.skid))
+      OR e.event_product_id = LOWER(TRIM(pp.sku))
+      OR e.event_product_id = LOWER(TRIM(pp.barcode))
+  )
+
+  WHERE rn = 1
+),
+
+-- =====================================================
+-- 11. DAILY PDP AT PRODUCT LEVEL
+-- =====================================================
+
+pdp_by_product AS (
+  SELECT
+    e.create_date,
+    pm.product_id,
+
+    COUNT(*) AS pdp_views
+
+  FROM `slikk-prod.slikksilver.silver_pdp_events` e
+
+  JOIN product_mapping pm
+    ON LOWER(TRIM(e.product_id)) = pm.event_product_id
+
+  CROSS JOIN date_range d
+
+  WHERE
+    e.create_date BETWEEN d.prev_start AND d.curr_end
+
+  GROUP BY 1, 2
+),
+
+-- =====================================================
+-- 12. STYLE LEVEL PDP FOR BOTH PERIODS
+-- =====================================================
+
+style_pdp AS (
+  SELECT
+    pm.division,
+    pm.brand,
+    pm.style_id,
+
+    SUM(IF(
+      p.create_date BETWEEN d.prev_start AND d.prev_end,
+      p.pdp_views, 0
+    )) AS prev_7d_pdp,
+
+    SUM(IF(
+      p.create_date BETWEEN d.curr_start AND d.curr_end,
+      p.pdp_views, 0
+    )) AS curr_7d_pdp
+
+  FROM pdp_by_product p
+
+  JOIN product_master pm
+    ON pm.product_id = p.product_id
+
+  CROSS JOIN date_range d
+
+  GROUP BY 1, 2, 3
+),
+
+-- =====================================================
+-- 13. SKU + COMPANY TO STYLE MAPPING
+-- =====================================================
+
+sku_style_mapping AS (
+  SELECT
+    sku,
+    company_code,
+    division,
+    brand,
+    style_id
+
+  FROM product_master
+
+  WHERE
+    sku IS NOT NULL
+    AND company_code IS NOT NULL
+
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY sku, company_code
+    ORDER BY product_id, division, brand, style_id
+  ) = 1
+),
+
+-- =====================================================
+-- 14. DAILY INVENTORY AT SKU + STORE LEVEL
+-- =====================================================
+
+sku_store_inventory AS (
+  SELECT
+    i.sku,
+
+    LOWER(TRIM(i.company_code)) AS company_code,
+
+    i.create_date AS inventory_date,
+
+    LOWER(TRIM(i.store_code)) AS store_code,
+
+    SUM(
+      SAFE_CAST(i.quantity AS NUMERIC)
+    ) AS inventory_qty
+
+  FROM
+    `slikk-prod.slikkprodpublic.product_inventorysnapshot` i
+
+  CROSS JOIN date_range d
+
+  WHERE
+    i.create_date BETWEEN d.prev_start AND d.curr_end
+
+  GROUP BY 1, 2, 3, 4
+),
+
+-- =====================================================
+-- 15. DAILY SKU INVENTORY ACROSS ALL STORES
+-- =====================================================
+
+sku_daily_inventory AS (
+  SELECT
+    sku,
+    company_code,
+    inventory_date,
+
+    SUM(inventory_qty) AS total_sku_inventory
+
+  FROM sku_store_inventory
+
+  GROUP BY 1, 2, 3
+),
+
+-- =====================================================
+-- 16. DAILY STYLE INVENTORY ACROSS ALL SKUS AND STORES
+-- =====================================================
+
+style_daily_inventory AS (
+  SELECT
+    sm.division,
+    sm.brand,
+    sm.style_id,
+    i.inventory_date,
+
+    SUM(i.total_sku_inventory) AS total_style_inventory
+
+  FROM sku_daily_inventory i
+
+  JOIN sku_style_mapping sm
+    ON sm.sku = i.sku
+    AND sm.company_code = i.company_code
+
+  GROUP BY 1, 2, 3, 4
+),
+
+-- =====================================================
+-- 17. CHECK SNAPSHOT DATE AVAILABILITY
+-- =====================================================
+
+snapshot_available_dates AS (
+  SELECT DISTINCT
+    inventory_date
+
+  FROM sku_store_inventory
+),
+
+-- =====================================================
+-- 18. GENERATE ALL 14 CALENDAR DAYS
+-- =====================================================
+
+calendar_days AS (
+  SELECT
+    calendar_date
+
+  FROM date_range d
+
+  CROSS JOIN UNNEST(
+    GENERATE_DATE_ARRAY(
+      d.prev_start,
+      d.curr_end
+    )
+  ) AS calendar_date
+),
+
+-- =====================================================
+-- 19. COMPLETE STYLE + DATE INVENTORY GRID
+-- =====================================================
+
+style_inventory_calendar AS (
+  SELECT
+    s.division,
+    s.brand,
+    s.style_id,
+
+    c.calendar_date,
+
+    CASE
+
+      -- Entire snapshot date missing
+      WHEN a.inventory_date IS NULL
+        THEN NULL
+
+      -- Snapshot exists but style has no inventory row
+      ELSE COALESCE(i.total_style_inventory, 0)
+
+    END AS daily_inventory
+
+  FROM style_metrics s
+
+  CROSS JOIN calendar_days c
+
+  LEFT JOIN style_daily_inventory i
+    ON i.division = s.division
+    AND i.brand = s.brand
+    AND i.style_id = s.style_id
+    AND i.inventory_date = c.calendar_date
+
+  LEFT JOIN snapshot_available_dates a
+    ON a.inventory_date = c.calendar_date
+),
+
+-- =====================================================
+-- 20. AVERAGE STYLE INVENTORY FOR BOTH PERIODS
+-- =====================================================
+
+style_avg_inventory AS (
+  SELECT
+    division,
+    brand,
+    style_id,
+
+    CASE
+      WHEN COUNTIF(
+        calendar_date BETWEEN d.prev_start AND d.prev_end
+        AND daily_inventory IS NOT NULL
+      ) = 7
+
+      THEN SAFE_DIVIDE(
+        SUM(IF(
+          calendar_date BETWEEN d.prev_start AND d.prev_end,
+          daily_inventory, 0
+        )),
+        7
+      )
+
+      ELSE NULL
+    END AS prev_7d_avg_inventory,
+
+    CASE
+      WHEN COUNTIF(
+        calendar_date BETWEEN d.curr_start AND d.curr_end
+        AND daily_inventory IS NOT NULL
+      ) = 7
+
+      THEN SAFE_DIVIDE(
+        SUM(IF(
+          calendar_date BETWEEN d.curr_start AND d.curr_end,
+          daily_inventory, 0
+        )),
+        7
+      )
+
+      ELSE NULL
+    END AS curr_7d_avg_inventory
+
+  FROM style_inventory_calendar
+
+  CROSS JOIN date_range d
+
+  GROUP BY 1, 2, 3
+),
+
+-- =====================================================
+-- 21. COMBINE SALES + PDP + INVENTORY
+-- =====================================================
+
+combined_metrics AS (
+  SELECT
+    s.*,
+
+    COALESCE(p.prev_7d_pdp, 0) AS prev_7d_pdp,
+
+    COALESCE(p.curr_7d_pdp, 0) AS curr_7d_pdp,
+
+    SAFE_DIVIDE(
+      s.prev_7d_qty,
+      p.prev_7d_pdp
+    ) * 100 AS prev_7d_cvr_pct,
+
+    SAFE_DIVIDE(
+      s.curr_7d_qty,
+      p.curr_7d_pdp
+    ) * 100 AS curr_7d_cvr_pct,
+
+    i.prev_7d_avg_inventory,
+    i.curr_7d_avg_inventory
+
+  FROM style_metrics s
+
+  LEFT JOIN style_pdp p
+    ON p.division = s.division
+    AND p.brand = s.brand
+    AND p.style_id = s.style_id
+
+  LEFT JOIN style_avg_inventory i
+    ON i.division = s.division
+    AND i.brand = s.brand
+    AND i.style_id = s.style_id
+),
+
+-- =====================================================
+-- 22. ALL CHANGE AND PERFORMANCE METRICS
+-- =====================================================
+
+performance AS (
+  SELECT
+    *,
+
+    -- ASP CHANGE
+    SAFE_DIVIDE(
+      curr_7d_asp - prev_7d_asp,
+      prev_7d_asp
+    ) * 100 AS asp_change_pct,
+
+    -- QUANTITY GROWTH
+    SAFE_DIVIDE(
+      curr_7d_qty - prev_7d_qty,
+      prev_7d_qty
+    ) * 100 AS qty_growth_pct,
+
+    -- GMV GROWTH
+    SAFE_DIVIDE(
+      curr_7d_gmv - prev_7d_gmv,
+      prev_7d_gmv
+    ) * 100 AS gmv_growth_pct,
+
+    -- PDP GROWTH
+    SAFE_DIVIDE(
+      curr_7d_pdp - prev_7d_pdp,
+      prev_7d_pdp
+    ) * 100 AS pdp_growth_pct,
+
+    -- CVR CHANGE IN PERCENTAGE POINTS
+    curr_7d_cvr_pct - prev_7d_cvr_pct
+      AS cvr_change_pp,
+
+    -- AVERAGE INVENTORY CHANGE
+    SAFE_DIVIDE(
+      curr_7d_avg_inventory - prev_7d_avg_inventory,
+      prev_7d_avg_inventory
+    ) * 100 AS inventory_change_pct,
+
+    -- PLATFORM QUANTITY SHARE CHANGE
+    curr_qty_share_pct - prev_qty_share_pct
+      AS qty_share_change_pp,
+
+    -- PLATFORM GMV SHARE CHANGE
+    curr_gmv_share_pct - prev_gmv_share_pct
+      AS gmv_share_change_pp,
+
+    -- PLATFORM ADJUSTED GMV IMPACT
+    curr_7d_gmv - expected_gmv_vs_platform
+      AS incremental_gmv_vs_platform
+
+  FROM combined_metrics
+)
+
+-- =====================================================
+-- 23. FINAL CLEAN OUTPUT
+-- =====================================================
+
+SELECT
+  division,
+  brand,
+  style_id,
+
+  style_contribution_segment AS `Style segment`,
+
+  -- ===================================================
+  -- ASP
+  -- ===================================================
+
+  ROUND(prev_7d_asp, 2) AS `17-23rd asp`,
+
+  ROUND(curr_7d_asp, 2) AS `24-30th asp`,
+
+  FORMAT('%.2f%%', asp_change_pct)
+    AS `Change%`,
+
+  -- ===================================================
+  -- QUANTITY
+  -- ===================================================
+
+  prev_7d_qty AS `17-23rd qty`,
+
+  curr_7d_qty AS `24-30th qty`,
+
+  FORMAT('%.2f%%', qty_growth_pct)
+    AS `Growth% Qty`,
+
+  -- ===================================================
+  -- GMV
+  -- ===================================================
+
+  ROUND(prev_7d_gmv, 2) AS `17-23rd gmv`,
+
+  ROUND(curr_7d_gmv, 2) AS `24-30th gmv`,
+
+  FORMAT('%.2f%%', gmv_growth_pct)
+    AS `Growth% Gmv`,
+
+  -- ===================================================
+  -- PDP VIEWS
+  -- ===================================================
+
+  prev_7d_pdp AS `17-23rd PDP`,
+
+  curr_7d_pdp AS `24-30th PDP`,
+
+  FORMAT('%.2f%%', pdp_growth_pct)
+    AS `PDP Growth%`,
+
+  -- ===================================================
+  -- CONVERSION
+  -- ===================================================
+
+  FORMAT('%.2f%%', prev_7d_cvr_pct)
+    AS `17-23rd CVR%`,
+
+  FORMAT('%.2f%%', curr_7d_cvr_pct)
+    AS `24-30th CVR%`,
+
+  ROUND(cvr_change_pp, 2)
+    AS `CVR Change pp`,
+
+  -- ===================================================
+  -- AVERAGE INVENTORY
+  -- ===================================================
+
+  ROUND(prev_7d_avg_inventory, 2)
+    AS `17-23rd Avg Inv`,
+
+  ROUND(curr_7d_avg_inventory, 2)
+    AS `24-30th Avg Inv`,
+
+  FORMAT('%.2f%%', inventory_change_pct)
+    AS `Inv Change%`,
+
+  -- ===================================================
+  -- PLATFORM QUANTITY SHARE
+  -- ===================================================
+
+  FORMAT('%.4f%%', prev_qty_share_pct)
+    AS `17-23rd Qty share%`,
+
+  FORMAT('%.4f%%', curr_qty_share_pct)
+    AS `24-30th qty share%`,
+
+  FORMAT('%.4f%%', qty_share_change_pp)
+    AS `qty share change %`,
+
+  -- ===================================================
+  -- PLATFORM GMV SHARE
+  -- ===================================================
+
+  FORMAT('%.4f%%', prev_gmv_share_pct)
+    AS `17-23rd Gmv share%`,
+
+  FORMAT('%.4f%%', curr_gmv_share_pct)
+    AS `24-30th Gmv share%`,
+
+  FORMAT('%.4f%%', gmv_share_change_pp)
+    AS `Gmv share change %`,
+
+  -- ===================================================
+  -- PLATFORM ADJUSTED GMV IMPACT
+  -- ===================================================
+
+  ROUND(incremental_gmv_vs_platform, 2)
+    AS incremental_gmv_vs_platform,
+
+  -- ===================================================
+  -- PERFORMANCE REMARK
+  -- ===================================================
+
+  CASE
+
+    WHEN prev_7d_qty = 0
+      THEN 'No Previous Sales'
+
+    WHEN curr_7d_qty = 0
+      THEN 'No Current Sales'
+
+    WHEN asp_change_pct IS NULL
+      OR gmv_growth_pct IS NULL
+      OR gmv_share_change_pp IS NULL
+      THEN 'Insufficient Data'
+
+    ELSE CONCAT(
+
+      -- PRICE MOVEMENT
+      CASE
+        WHEN ROUND(asp_change_pct, 2) < 0
+          THEN 'Price Drop'
+
+        WHEN ROUND(asp_change_pct, 2) > 0
+          THEN 'Price Increase'
+
+        ELSE 'Price Stable'
+      END,
+
+      ' | ',
+
+      -- QUANTITY MOVEMENT
+      CASE
+        WHEN curr_7d_qty > prev_7d_qty
+          THEN 'Qty Gain'
+
+        WHEN curr_7d_qty < prev_7d_qty
+          THEN 'Qty Loss'
+
+        ELSE 'Qty Stable'
+      END,
+
+      ' | ',
+
+      -- GMV MOVEMENT
+      CASE
+        WHEN ROUND(gmv_growth_pct, 2) > 0
+          THEN 'GMV Gain'
+
+        WHEN ROUND(gmv_growth_pct, 2) < 0
+          THEN 'GMV Loss'
+
+        ELSE 'GMV Stable'
+      END,
+
+      ' | ',
+
+      -- PLATFORM PERFORMANCE
+      CASE
+        WHEN gmv_share_change_pp > 0
+          THEN 'Platform Outperform'
+
+        WHEN gmv_share_change_pp < 0
+          THEN 'Platform Underperform'
+
+        ELSE 'Platform In Line'
+      END
+
+    )
+
+  END AS performance_remark,
+
+  -- ===================================================
+  -- SIGNIFICANCE FLAG
+  -- ===================================================
+
+  CASE
+
+    WHEN prev_7d_qty = 0 OR curr_7d_qty = 0
+      THEN 'No Comparable Sales'
+
+    WHEN prev_7d_qty < 5 OR curr_7d_qty < 5
+      THEN 'Low Sales Base'
+
+    WHEN asp_change_pct IS NULL
+      OR qty_growth_pct IS NULL
+      OR gmv_growth_pct IS NULL
+      THEN 'Insufficient Data'
+
+    WHEN ABS(asp_change_pct) < 5
+      THEN 'Minor Price Change'
+
+    WHEN ABS(qty_growth_pct) >= 10
+      OR ABS(gmv_growth_pct) >= 10
+      THEN 'Significant Change'
+
+    ELSE 'Limited Impact'
+
+  END AS significance_flag
+
+FROM performance
+
+ORDER BY
+  division,
+  brand,
+  total_qty_last_90d DESC,
+  style_id;
