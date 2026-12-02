@@ -1,0 +1,574 @@
+WITH date_range AS (
+  SELECT
+    DATE_SUB(DATE '2026-12-01', INTERVAL 89 DAY) AS start_90d,
+    DATE '2026-11-18' AS start_14d,
+    DATE '2026-12-01' AS end_date
+),
+
+-- =====================================================
+-- 1. ENTIRE PLATFORM DAILY QUANTITY AND GMV
+-- =====================================================
+
+platform_sales AS (
+  SELECT
+    DATE(oo.create_date, 'Asia/Kolkata') AS order_date,
+
+    SUM(
+      SAFE_CAST(oi.quantity AS NUMERIC)
+    ) AS platform_qty,
+
+    SUM(
+      SAFE_CAST(oi.sp AS NUMERIC)
+      * SAFE_CAST(oi.quantity AS NUMERIC)
+    ) AS platform_gmv
+
+  FROM `slikk-prod.slikkprodpublic.order_order` oo
+
+  JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oo.id = oi.order_id
+
+  CROSS JOIN date_range d
+
+  WHERE oo.status NOT IN ('OPEN', 'FAILED')
+    AND oo.delivery_type != 'EXCHANGE'
+    AND DATE(oo.create_date, 'Asia/Kolkata')
+        BETWEEN d.start_14d AND d.end_date
+
+  GROUP BY 1
+),
+
+-- =====================================================
+-- 2. FOOTWEAR PRODUCT MAPPING
+-- =====================================================
+
+footwear_products AS (
+  SELECT DISTINCT product_id
+
+  FROM `slikk-prod.slikkanalytics.silver_new_product_tags`
+
+  WHERE LOWER(TRIM(division)) = 'footwear'
+),
+
+-- =====================================================
+-- 3. JM LOOKS SALES BASE
+-- =====================================================
+
+base AS (
+  SELECT
+    DATE(oo.create_date, 'Asia/Kolkata') AS order_date,
+
+    'Footwear' AS division,
+    'JM Looks' AS brand,
+
+    pp.variant_id AS style_id,
+
+    SAFE_CAST(oi.quantity AS NUMERIC) AS quantity,
+    SAFE_CAST(oi.sp AS NUMERIC) AS sp,
+
+    SAFE_CAST(oi.sp AS NUMERIC)
+      * SAFE_CAST(oi.quantity AS NUMERIC) AS gmv
+
+  FROM `slikk-prod.slikkprodpublic.order_order` oo
+
+  JOIN `slikk-prod.slikkprodpublic.order_orderitem` oi
+    ON oo.id = oi.order_id
+
+  JOIN `slikk-prod.slikkprodpublic.product_product` pp
+    ON pp.id = oi.product_id
+
+  JOIN `slikk-prod.slikkprodpublic.product_brand` pb
+    ON pb.id = pp.brand_id
+
+  JOIN footwear_products nt
+    ON nt.product_id = pp.id
+
+  CROSS JOIN date_range d
+
+  WHERE oo.status NOT IN ('OPEN', 'FAILED')
+    AND oo.delivery_type != 'EXCHANGE'
+
+    AND DATE(oo.create_date, 'Asia/Kolkata')
+        BETWEEN d.start_90d AND d.end_date
+
+    AND LOWER(TRIM(pb.name)) = 'jm looks'
+    AND pp.variant_id IS NOT NULL
+),
+
+-- =====================================================
+-- 4. LAST 90 DAYS STYLE QUANTITY
+-- =====================================================
+
+style_sales AS (
+  SELECT
+    division,
+    brand,
+    style_id,
+
+    SUM(quantity) AS total_qty_90d
+
+  FROM base
+
+  GROUP BY 1, 2, 3
+),
+
+-- =====================================================
+-- 5. STYLE CONTRIBUTION RANKING
+-- =====================================================
+
+ranked AS (
+  SELECT
+    *,
+
+    SUM(total_qty_90d) OVER (
+      PARTITION BY division, brand
+    ) AS brand_total_qty,
+
+    SUM(total_qty_90d) OVER (
+      PARTITION BY division, brand
+      ORDER BY total_qty_90d DESC, style_id
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cumulative_qty
+
+  FROM style_sales
+),
+
+style_segment AS (
+  SELECT
+    division,
+    brand,
+    style_id,
+    total_qty_90d,
+
+    ROUND(
+      SAFE_DIVIDE(
+        cumulative_qty,
+        brand_total_qty
+      ) * 100,
+      2
+    ) AS cumulative_qty_contribution_pct,
+
+    CASE
+      WHEN SAFE_DIVIDE(
+        cumulative_qty - total_qty_90d,
+        brand_total_qty
+      ) < 0.80
+      THEN 'TOP 80%'
+      ELSE 'REMAINING 20%'
+    END AS style_contribution_segment
+
+  FROM ranked
+),
+
+-- =====================================================
+-- 6. DAILY STYLE LEVEL SALES
+-- =====================================================
+
+daily_sales AS (
+  SELECT
+    order_date,
+    division,
+    brand,
+    style_id,
+
+    SUM(quantity) AS qty,
+
+    SUM(gmv) AS gmv,
+
+    ROUND(
+      SAFE_DIVIDE(
+        SUM(gmv),
+        SUM(quantity)
+      ),
+      2
+    ) AS asp
+
+  FROM base
+
+  CROSS JOIN date_range d
+
+  WHERE order_date BETWEEN d.start_14d AND d.end_date
+
+  GROUP BY 1, 2, 3, 4
+),
+
+-- =====================================================
+-- 7. STYLES SOLD AT LEAST ONCE IN LAST 14 DAYS
+-- =====================================================
+
+eligible_styles AS (
+  SELECT DISTINCT
+    division,
+    brand,
+    style_id
+
+  FROM daily_sales
+
+  WHERE qty > 0
+),
+
+-- =====================================================
+-- 8. GENERATE ALL 14 CALENDAR DATES
+-- =====================================================
+
+calendar AS (
+  SELECT
+    dt AS order_date
+
+  FROM date_range d
+
+  CROSS JOIN UNNEST(
+    GENERATE_DATE_ARRAY(
+      d.start_14d,
+      d.end_date
+    )
+  ) AS dt
+),
+
+style_calendar AS (
+  SELECT
+    s.division,
+    s.brand,
+    s.style_id,
+    c.order_date
+
+  FROM eligible_styles s
+
+  CROSS JOIN calendar c
+),
+
+-- =====================================================
+-- 9. DAILY ASP, QTY, GMV AND PLATFORM SHARES
+-- =====================================================
+
+daily_data AS (
+  SELECT
+    sc.division,
+    sc.brand,
+    sc.style_id,
+    sc.order_date,
+
+    ds.asp,
+
+    COALESCE(ds.qty, 0) AS qty,
+
+    COALESCE(ds.gmv, 0) AS gmv,
+
+    SAFE_DIVIDE(
+      COALESCE(ds.qty, 0),
+      ps.platform_qty
+    ) * 100 AS qty_share_pct,
+
+    SAFE_DIVIDE(
+      COALESCE(ds.gmv, 0),
+      ps.platform_gmv
+    ) * 100 AS gmv_share_pct
+
+  FROM style_calendar sc
+
+  LEFT JOIN daily_sales ds
+    ON ds.order_date = sc.order_date
+    AND ds.division = sc.division
+    AND ds.brand = sc.brand
+    AND ds.style_id = sc.style_id
+
+  LEFT JOIN platform_sales ps
+    ON ps.order_date = sc.order_date
+),
+
+-- =====================================================
+-- 10. COMBINE WITH 90-DAY CONTRIBUTION
+-- =====================================================
+
+final_data AS (
+  SELECT
+    d.*,
+
+    s.total_qty_90d,
+    s.cumulative_qty_contribution_pct,
+    s.style_contribution_segment,
+
+    FORMAT('%.4f%%', d.qty_share_pct) AS qty_share,
+
+    FORMAT('%.4f%%', d.gmv_share_pct) AS gmv_share
+
+  FROM daily_data d
+
+  JOIN style_segment s
+    ON s.division = d.division
+    AND s.brand = d.brand
+    AND s.style_id = d.style_id
+)
+
+-- =====================================================
+-- 11. FINAL DATE-WISE HORIZONTAL OUTPUT
+-- =====================================================
+
+SELECT
+  division,
+  brand,
+  style_id,
+
+  total_qty_90d,
+
+  FORMAT(
+    '%.2f%%',
+    cumulative_qty_contribution_pct
+  ) AS cumulative_qty_contribution_pct,
+
+  style_contribution_segment,
+
+  SUM(qty) AS total_qty_14d,
+
+  ROUND(SUM(gmv), 2) AS total_gmv_14d,
+
+  -- 18 November
+
+  MAX(IF(order_date = DATE '2026-11-18', asp, NULL))
+    AS ASP_18_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-18', qty, NULL))
+    AS Qty_18_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-18', qty_share, NULL))
+    AS Qty_Share_18_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-18', gmv, NULL)), 2)
+    AS GMV_18_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-18', gmv_share, NULL))
+    AS GMV_Share_18_Nov,
+
+  -- 19 November
+
+  MAX(IF(order_date = DATE '2026-11-19', asp, NULL))
+    AS ASP_19_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-19', qty, NULL))
+    AS Qty_19_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-19', qty_share, NULL))
+    AS Qty_Share_19_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-19', gmv, NULL)), 2)
+    AS GMV_19_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-19', gmv_share, NULL))
+    AS GMV_Share_19_Nov,
+
+  -- 20 November
+
+  MAX(IF(order_date = DATE '2026-11-20', asp, NULL))
+    AS ASP_20_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-20', qty, NULL))
+    AS Qty_20_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-20', qty_share, NULL))
+    AS Qty_Share_20_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-20', gmv, NULL)), 2)
+    AS GMV_20_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-20', gmv_share, NULL))
+    AS GMV_Share_20_Nov,
+
+  -- 21 November
+
+  MAX(IF(order_date = DATE '2026-11-21', asp, NULL))
+    AS ASP_21_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-21', qty, NULL))
+    AS Qty_21_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-21', qty_share, NULL))
+    AS Qty_Share_21_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-21', gmv, NULL)), 2)
+    AS GMV_21_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-21', gmv_share, NULL))
+    AS GMV_Share_21_Nov,
+
+  -- 22 November
+
+  MAX(IF(order_date = DATE '2026-11-22', asp, NULL))
+    AS ASP_22_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-22', qty, NULL))
+    AS Qty_22_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-22', qty_share, NULL))
+    AS Qty_Share_22_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-22', gmv, NULL)), 2)
+    AS GMV_22_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-22', gmv_share, NULL))
+    AS GMV_Share_22_Nov,
+
+  -- 23 November
+
+  MAX(IF(order_date = DATE '2026-11-23', asp, NULL))
+    AS ASP_23_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-23', qty, NULL))
+    AS Qty_23_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-23', qty_share, NULL))
+    AS Qty_Share_23_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-23', gmv, NULL)), 2)
+    AS GMV_23_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-23', gmv_share, NULL))
+    AS GMV_Share_23_Nov,
+
+  -- 24 November
+
+  MAX(IF(order_date = DATE '2026-11-24', asp, NULL))
+    AS ASP_24_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-24', qty, NULL))
+    AS Qty_24_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-24', qty_share, NULL))
+    AS Qty_Share_24_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-24', gmv, NULL)), 2)
+    AS GMV_24_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-24', gmv_share, NULL))
+    AS GMV_Share_24_Nov,
+
+  -- 25 November
+
+  MAX(IF(order_date = DATE '2026-11-25', asp, NULL))
+    AS ASP_25_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-25', qty, NULL))
+    AS Qty_25_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-25', qty_share, NULL))
+    AS Qty_Share_25_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-25', gmv, NULL)), 2)
+    AS GMV_25_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-25', gmv_share, NULL))
+    AS GMV_Share_25_Nov,
+
+  -- 26 November
+
+  MAX(IF(order_date = DATE '2026-11-26', asp, NULL))
+    AS ASP_26_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-26', qty, NULL))
+    AS Qty_26_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-26', qty_share, NULL))
+    AS Qty_Share_26_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-26', gmv, NULL)), 2)
+    AS GMV_26_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-26', gmv_share, NULL))
+    AS GMV_Share_26_Nov,
+
+  -- 27 November
+
+  MAX(IF(order_date = DATE '2026-11-27', asp, NULL))
+    AS ASP_27_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-27', qty, NULL))
+    AS Qty_27_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-27', qty_share, NULL))
+    AS Qty_Share_27_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-27', gmv, NULL)), 2)
+    AS GMV_27_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-27', gmv_share, NULL))
+    AS GMV_Share_27_Nov,
+
+  -- 28 November
+
+  MAX(IF(order_date = DATE '2026-11-28', asp, NULL))
+    AS ASP_28_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-28', qty, NULL))
+    AS Qty_28_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-28', qty_share, NULL))
+    AS Qty_Share_28_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-28', gmv, NULL)), 2)
+    AS GMV_28_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-28', gmv_share, NULL))
+    AS GMV_Share_28_Nov,
+
+  -- 29 November
+
+  MAX(IF(order_date = DATE '2026-11-29', asp, NULL))
+    AS ASP_29_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-29', qty, NULL))
+    AS Qty_29_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-29', qty_share, NULL))
+    AS Qty_Share_29_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-29', gmv, NULL)), 2)
+    AS GMV_29_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-29', gmv_share, NULL))
+    AS GMV_Share_29_Nov,
+
+  -- 30 November
+
+  MAX(IF(order_date = DATE '2026-11-30', asp, NULL))
+    AS ASP_30_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-30', qty, NULL))
+    AS Qty_30_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-30', qty_share, NULL))
+    AS Qty_Share_30_Nov,
+
+  ROUND(MAX(IF(order_date = DATE '2026-11-30', gmv, NULL)), 2)
+    AS GMV_30_Nov,
+
+  MAX(IF(order_date = DATE '2026-11-30', gmv_share, NULL))
+    AS GMV_Share_30_Nov,
+
+  -- 1 December
+
+  MAX(IF(order_date = DATE '2026-12-01', asp, NULL))
+    AS ASP_01_Dec,
+
+  MAX(IF(order_date = DATE '2026-12-01', qty, NULL))
+    AS Qty_01_Dec,
+
+  MAX(IF(order_date = DATE '2026-12-01', qty_share, NULL))
+    AS Qty_Share_01_Dec,
+
+  ROUND(MAX(IF(order_date = DATE '2026-12-01', gmv, NULL)), 2)
+    AS GMV_01_Dec,
+
+  MAX(IF(order_date = DATE '2026-12-01', gmv_share, NULL))
+    AS GMV_Share_01_Dec
+
+FROM final_data
+
+GROUP BY
+  division,
+  brand,
+  style_id,
+  total_qty_90d,
+  cumulative_qty_contribution_pct,
+  style_contribution_segment
+
+ORDER BY
+  total_qty_90d DESC,
+  style_id;
